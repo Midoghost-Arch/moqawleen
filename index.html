@@ -198,19 +198,65 @@
     };
   }
 
-  // ---- backup ----
+  // ---- backup (آمن: معاينة + مطابقة بالمعرّف + منع التكرار + تراجع) ----
+  var UNDO='moqawleen.undo';
+  function undoSnap(){try{return JSON.parse(localStorage.getItem(UNDO)||'null');}catch(e){return null;}}
+  function pushUndo(){try{localStorage.setItem(UNDO,JSON.stringify({at:Date.now(),data:S}));}catch(e){}}
+  function sigP(p){return (p.date||'')+'|'+(Number(p.amount)||0)+'|'+(p.kind||'دفعة');}
+  function normalize(list){
+    return (list||[]).map(function(c){
+      c.id=c.id||uid();
+      c.payments=(c.payments||[]).map(function(p){p.id=p.id||uid();return p;});
+      c.agreed=Number(c.agreed)||0;
+      return c;
+    });
+  }
+
+  function planImport(d){
+    var byId={}, byName={};
+    S.contractors.forEach(function(c){byId[c.id]=c;var k=String(c.name||'').trim();(byName[k]=byName[k]||[]).push(c);});
+    var plan={newC:[],addP:[],dupP:0,sameName:[],inC:(d.contractors||[]).length,inP:0};
+    (d.contractors||[]).forEach(function(nc){
+      plan.inP+=(nc.payments||[]).length;
+      var ex=nc.id?byId[nc.id]:null;
+      if(!ex){
+        plan.newC.push(nc);
+        var same=byName[String(nc.name||'').trim()];
+        if(same&&same.length)plan.sameName.push(String(nc.name||''));
+        return;
+      }
+      var haveId={},haveSig={};
+      (ex.payments||[]).forEach(function(p){if(p.id)haveId[p.id]=1;haveSig[sigP(p)]=1;});
+      (nc.payments||[]).forEach(function(p){
+        var s=sigP(p);
+        if(p.id&&haveId[p.id]){plan.dupP++;return;}
+        if(!p.id&&haveSig[s]){plan.dupP++;return;}
+        plan.addP.push({to:ex,p:p});
+        if(p.id)haveId[p.id]=1;
+        haveSig[s]=1;
+      });
+    });
+    return plan;
+  }
+
   $('btnBackup').onclick=function(){
+    var u=undoSnap();
     openModal('<h2>النسخة الاحتياطية</h2>'
       +'<p class="mt" style="margin-top:0">النسخة فيها كل المقاولين ودفعاتهم.</p>'
       +'<div class="btns"><button class="ok" id="bExp">تصدير</button><button class="ok" id="bImp" style="background:#0f6b8a">استيراد</button></div>'
+      +(u?'<div class="btns"><button class="no" id="bUndo">تراجع عن آخر استيراد ('+fdate(new Date(u.at).toISOString().slice(0,10))+')</button></div>':'')
       +'<div class="btns"><button class="no" id="bClose">إغلاق</button></div>');
     $('bClose').onclick=closeModal;
     $('bExp').onclick=function(){closeModal();doExport();};
     $('bImp').onclick=function(){closeModal();$('fileJson').value='';$('fileJson').click();};
+    if(u&&$('bUndo'))$('bUndo').onclick=function(){
+      if(!confirm('ترجع البيانات لحالة ما قبل آخر استيراد؟'))return;
+      S=u.data;save();localStorage.removeItem(UNDO);closeModal();view={mode:'home'};render();toast('اترجعت البيانات القديمة');
+    };
   };
 
   function doExport(){
-    var json=JSON.stringify(S);
+    var json=JSON.stringify({app:'moqawleen',schema:1,exportedAt:new Date().toISOString(),contractors:S.contractors});
     var name='moqawleen-backup-'+today()+'.json';
     try{
       var blob=new Blob([json],{type:'application/json'});
@@ -222,6 +268,33 @@
     }catch(e){toast('مش قادر أحفظ النسخة');}
   }
 
+  function showPreview(d){
+    var plan=planImport(d);
+    var lines='<p class="mt" style="margin-top:0">النسخة فيها '+plan.inC+' مقاول و'+plan.inP+' دفعة.</p>'
+      +'<div class="card" style="margin:0 0 10px"><div class="cat"><span class="n">مقاولين جداد هيتضافوا</span><span class="v">'+plan.newC.length+'</span></div>'
+      +'<div class="cat"><span class="n">دفعات جديدة على مقاولين موجودين</span><span class="v">'+plan.addP.length+'</span></div>'
+      +'<div class="cat"><span class="n">دفعات موجودة أصلاً (هتتجاهل)</span><span class="v">'+plan.dupP+'</span></div></div>';
+    if(plan.sameName.length)lines+='<p class="mt">فيه '+plan.sameName.length+' اسم موجود عندك بالفعل وهيتضاف كسجل منفصل: '+esc(plan.sameName.join('، '))+'</p>';
+    openModal('<h2>مراجعة الاستيراد</h2>'+lines
+      +'<p class="mt">«دمج» بيضيف الجديد بس ويحافظ على اللي عندك. «استبدال» بيمسح اللي عندك ويحط النسخة مكانها.</p>'
+      +'<div class="btns"><button class="ok" id="pMerge">دمج</button><button class="ok" id="pReplace" style="background:#b26a00">استبدال</button></div>'
+      +'<div class="btns"><button class="no" id="pCancel">إلغاء</button></div>');
+    $('pCancel').onclick=closeModal;
+    $('pMerge').onclick=function(){
+      pushUndo();
+      plan.newC.forEach(function(nc){nc.id=nc.id||uid();nc.payments=(nc.payments||[]).map(function(p){p.id=p.id||uid();return p;});S.contractors.push(nc);});
+      plan.addP.forEach(function(x){x.to.payments=x.to.payments||[];if(!x.p.id)x.p.id=uid();x.to.payments.push(x.p);});
+      save();closeModal();view={mode:'home'};render();
+      toast('اتضاف '+plan.newC.length+' مقاول و'+plan.addP.length+' دفعة');
+    };
+    $('pReplace').onclick=function(){
+      if(!confirm('الاستبدال هيمسح كل البيانات اللي عندك ويحط النسخة. متأكد؟'))return;
+      pushUndo();
+      S={contractors:normalize(d.contractors)};
+      save();closeModal();view={mode:'home'};render();toast('تم الاستبدال');
+    };
+  }
+
   $('fileJson').onchange=function(){
     var f=this.files&&this.files[0]; if(!f)return;
     var r=new FileReader();
@@ -230,14 +303,8 @@
       if(!raw){toast('الملف فاضي');return;}
       var d;
       try{d=JSON.parse(raw);}catch(e){toast('الملف مش نسخة صحيحة');return;}
-      if(!d||!d.contractors){toast('الملف مش نسخة من التطبيق');return;}
-      if(!confirm('استيراد '+d.contractors.length+' مقاول؟ هيتضافوا للموجود.'))return;
-      d.contractors.forEach(function(nc){
-        var ex=null;S.contractors.forEach(function(x){if(x.name.trim()===String(nc.name||'').trim())ex=x;});
-        if(ex){ex.payments=(ex.payments||[]).concat(nc.payments||[]);if(nc.agreed)ex.agreed=nc.agreed;}
-        else S.contractors.push(nc);
-      });
-      save();view={mode:'home'};render();toast('تم الاستيراد');
+      if(!d||!d.contractors||!d.contractors.length){toast('الملف مش نسخة من التطبيق');return;}
+      showPreview(d);
     };
     r.readAsText(f);
   };
